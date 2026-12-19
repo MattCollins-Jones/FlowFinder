@@ -83,6 +83,10 @@ namespace Flow_Finder
             InitializeComponent();
             InitializeFlowsTable();
             dgvFlows.DataBindingComplete += DgvFlows_DataBindingComplete;
+            // the grid stays read-only per column; only the Select tick box is editable
+            dgvFlows.ReadOnly = false;
+            dgvFlows.CurrentCellDirtyStateChanged += DgvFlows_CurrentCellDirtyStateChanged;
+            dgvFlows.CellValueChanged += DgvFlows_CellValueChanged;
             this.Disposed += (s, e) => { _boldFont?.Dispose(); _boldFont = null; };
         }
 
@@ -96,6 +100,70 @@ namespace Flow_Finder
                 if (rowView["FlowId"] is Guid id && id != Guid.Empty)
                     row.Tag = id;
             }
+            ConfigureSelectColumn();
+        }
+
+        private const string SelectColumnName = "Select";
+
+        private void ConfigureSelectColumn()
+        {
+            if (!dgvFlows.Columns.Contains(SelectColumnName)) return;
+            foreach (DataGridViewColumn col in dgvFlows.Columns) col.ReadOnly = col.Name != SelectColumnName;
+            var sel = dgvFlows.Columns[SelectColumnName];
+            sel.DisplayIndex = 0;
+            sel.HeaderText = string.Empty;
+            sel.ToolTipText = "Tick flows to manage their Co-Owners in bulk";
+            sel.AutoSizeMode = DataGridViewAutoSizeColumnMode.None;
+            sel.Width = 32;
+            sel.Resizable = DataGridViewTriState.False;
+            UpdateSelectionStatus();
+        }
+
+        private void DgvFlows_CurrentCellDirtyStateChanged(object sender, EventArgs e)
+        {
+            // commit tick box clicks straight away so the value (and the selected count) updates without leaving the cell
+            if (dgvFlows.IsCurrentCellDirty && dgvFlows.CurrentCell is DataGridViewCheckBoxCell)
+                dgvFlows.CommitEdit(DataGridViewDataErrorContexts.Commit);
+        }
+
+        private void DgvFlows_CellValueChanged(object sender, DataGridViewCellEventArgs e)
+        {
+            if (e.RowIndex >= 0 && e.ColumnIndex >= 0 && dgvFlows.Columns[e.ColumnIndex].Name == SelectColumnName)
+                UpdateSelectionStatus();
+        }
+
+        /// <summary>Flows ticked in the Select column that are visible under the current filters.</summary>
+        private List<KeyValuePair<Guid, string>> GetCheckedFlows()
+        {
+            var list = new List<KeyValuePair<Guid, string>>();
+            if (flowsTable == null) return list;
+            foreach (DataRowView rv in flowsTable.DefaultView)
+            {
+                if (rv[SelectColumnName] is bool ticked && ticked && rv["FlowId"] is Guid id && id != Guid.Empty)
+                    list.Add(new KeyValuePair<Guid, string>(id, rv["Name"] as string ?? id.ToString()));
+            }
+            return list;
+        }
+
+        private void SetAllVisibleChecked(bool value)
+        {
+            if (flowsTable == null) return;
+            try { dgvFlows.EndEdit(); } catch { }
+            // snapshot first: if the grid is sorted by the Select column, changing values would reorder the view mid-loop
+            var rows = flowsTable.DefaultView.Cast<DataRowView>().Select(rv => rv.Row).ToList();
+            foreach (var r in rows) r[SelectColumnName] = value;
+            UpdateSelectionStatus();
+        }
+
+        private void UpdateSelectionStatus()
+        {
+            try
+            {
+                var count = GetCheckedFlows().Count;
+                var item = toolStripMenu?.Items.Find("tsbManageCoOwners", false).FirstOrDefault();
+                if (item != null) item.Text = count > 0 ? $"Manage Co-Owners ({count} selected)" : "Manage Co-Owners";
+            }
+            catch { }
         }
 
         private void InitializeFlowsTable()
@@ -114,6 +182,8 @@ namespace Flow_Finder
             // hidden flag column used for filtering (added at end so existing column indexes remain stable)
             flowsTable.Columns.Add("IsInManagedSolution", typeof(bool));
             flowsTable.Columns.Add("FlowId", typeof(Guid));
+            // tick box used to pick flows for bulk actions; shown as the first grid column
+            flowsTable.Columns.Add(SelectColumnName, typeof(bool)).DefaultValue = false;
 
             // Do not set DataSource or AutoSizeColumnsMode here — postpone to Load to avoid layout/resizing race conditions
         }
@@ -307,6 +377,7 @@ namespace Flow_Finder
 
             var dv = flowsTable.DefaultView;
             dv.RowFilter = filters.Any() ? string.Join(" AND ", filters) : string.Empty;
+            UpdateSelectionStatus();
             // Reapply conditional formatting after filtering
             try { ApplyConditionalFormattingToFlowsGrid(); } catch { }
         }
@@ -776,6 +847,9 @@ namespace Flow_Finder
                         if (!string.IsNullOrEmpty(f.ClientDataJson))
                             _flowClientData[f.Id] = f.ClientDataJson;
 
+                    // keep ticked flows ticked across a reload
+                    var previouslyChecked = new HashSet<Guid>(GetCheckedFlows().Select(kv => kv.Key));
+
                     try { dgvFlows.DataSource = null; } catch { }
                     flowsTable.Clear();
                     dgvFlows.SuspendLayout();
@@ -796,6 +870,7 @@ namespace Flow_Finder
                             row["Other Data Sources"] = f.OtherDataSources ?? string.Empty;
                             row["IsInManagedSolution"] = f.IsInManagedSolution;
                             row["FlowId"] = f.Id;
+                            row[SelectColumnName] = previouslyChecked.Contains(f.Id);
                             flowsTable.Rows.Add(row);
                         }
                         dgvFlows.DataSource = flowsTable;
@@ -837,6 +912,8 @@ namespace Flow_Finder
             {
                 if (toolStripMenu != null)
                 {
+                    AddRuntimeButtonIfMissing("tsbSelectAll", "Select All", (s, ev) => SetAllVisibleChecked(true));
+                    AddRuntimeButtonIfMissing("tsbClearSelection", "Clear Selection", (s, ev) => SetAllVisibleChecked(false));
                     AddRuntimeButtonIfMissing("tsbManageCoOwners", "Manage Co-Owners", global::FlowFinder.Properties.Resources.UsersMan, tsbManageCoOwners_Click);
                     AddRuntimeButtonIfMissing("tsbManageSolutions", "Manage Solutions", global::FlowFinder.Properties.Resources.SolIcon, tsbManageSolutions_Click);
                     AddRuntimeButtonIfMissing("tsbViewSchema", "View Schema", CreateCodeIcon(), tsbViewSchema_Click);
@@ -1004,6 +1081,14 @@ namespace Flow_Finder
 
         private void tsbManageCoOwners_Click(object sender, EventArgs e)
         {
+            try { dgvFlows.EndEdit(); } catch { }
+            var checkedFlows = GetCheckedFlows();
+            if (checkedFlows.Any())
+            {
+                ManageCoOwnersBulk(checkedFlows);
+                return;
+            }
+
             DataGridViewRow row = null;
             if (dgvFlows.SelectedRows != null && dgvFlows.SelectedRows.Count > 0) row = dgvFlows.SelectedRows[0];
             else row = dgvFlows.CurrentRow;
@@ -1024,6 +1109,22 @@ namespace Flow_Finder
                 {
                     RefreshAccordingtoSetting((Guid)row.Tag);
                 }
+            }
+        }
+
+        private void ManageCoOwnersBulk(List<KeyValuePair<Guid, string>> flows)
+        {
+            using (var dlg = new BulkCoOwnersDialog(Service, flows, s => LogInfo(s), s => LogWarning(s)))
+            {
+                dlg.ShowDialog(this);
+                try { dlg.LastOperation?.Wait(5000); } catch { }
+                if (!dlg.ChangesMade) return;
+
+                var mode = mySettings?.RefreshAfterDialogMode ?? Flow_Finder.RefreshMode.RefreshFlow;
+                if (mode == Flow_Finder.RefreshMode.None) return;
+                // a single flow can be refreshed in place; for several flows one full reload is cheaper than many single refreshes
+                if (flows.Count == 1 && mode == Flow_Finder.RefreshMode.RefreshFlow) RefreshSingleFlow(flows[0].Key);
+                else ExecuteMethod(FindCloudFlows);
             }
         }
 
