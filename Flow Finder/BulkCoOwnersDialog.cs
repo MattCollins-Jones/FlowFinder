@@ -168,16 +168,62 @@ namespace Flow_Finder
             if (!users.Any()) { MessageBox.Show(this, "Tick at least one user first.", "Manage Co-Owners", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
 
             var verb = add ? "add" : "remove";
-            var userText = users.Count == 1 ? users[0].Name : $"{users.Count} users";
-            var confirm = MessageBox.Show(this,
-                $"Do you want to {verb} {userText} as Co-Owner{(users.Count == 1 ? "" : "s")} {(add ? "on" : "from")} {_flows.Count} flow{(_flows.Count == 1 ? "" : "s")}?",
-                "Confirm", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-            if (confirm != DialogResult.Yes) return;
+            SetBusy(true);
+            var checking = new BusyForm("Checking flow owners..."); checking.Show(this);
 
+            // Sharing a flow needs its owner, so find out which selected flows the current user doesn't own.
+            Task.Run(() => new { Me = FlowOwnership.CurrentUserId(_service), Owners = FlowOwnership.GetOwners(_service, _flows.Select(f => f.Key)) })
+            .ContinueWith(t =>
+            {
+                try { checking.Close(); } catch { /* safe cleanup */ }
+                if (IsDisposed || !IsHandleCreated) return;
+                SetBusy(false);
+                if (t.IsFaulted)
+                {
+                    var msg = t.Exception?.InnerException?.Message ?? t.Exception?.Message;
+                    _logWarn("Failed to read flow owners: " + msg);
+                    MessageBox.Show(this, "Failed to read flow owners: " + msg, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+
+                var me = t.Result.Me;
+                var owners = t.Result.Owners;
+                var notMine = _flows.Count(f => owners.TryGetValue(f.Key, out var o) && !IsUser(o, me));
+
+                var userText = users.Count == 1 ? users[0].Name : $"{users.Count} users";
+                var action = $"{verb} {userText} as Co-Owner{(users.Count == 1 ? "" : "s")} {(add ? "on" : "from")} {_flows.Count} flow{(_flows.Count == 1 ? "" : "s")}";
+
+                bool keepOwnership = false;
+                if (notMine == 0)
+                {
+                    if (MessageBox.Show(this, $"Do you want to {action}?", "Confirm", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                }
+                else
+                {
+                    var answer = MessageBox.Show(this,
+                        $"You're about to {action}.\n\n" +
+                        $"You don't own {notMine} of {(notMine == 1 && _flows.Count == 1 ? "it" : "them")}. Only a flow's owner can change its Co-Owners, so you'll be made the owner of " +
+                        $"{(notMine == 1 ? "that flow" : "those flows")} first. This needs a role that can assign flows, such as System Administrator.\n\n" +
+                        "Do you want to stay the owner afterwards?\n\n" +
+                        "Yes: you become the owner, and each previous owner is kept as a Co-Owner.\n" +
+                        "No: each flow goes back to its original owner once the Co-Owners are changed.\n" +
+                        "Cancel: change nothing.",
+                        "Flows you don't own", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+                    if (answer == DialogResult.Cancel) return;
+                    keepOwnership = answer == DialogResult.Yes;
+                }
+
+                StartBulk(add, users, me, owners, keepOwnership);
+            }, TaskScheduler.FromCurrentSynchronizationContext());
+        }
+
+        private void StartBulk(bool add, List<ListItem> users, Guid me, Dictionary<Guid, EntityReference> owners, bool keepOwnership)
+        {
+            var verb = add ? "add" : "remove";
             SetBusy(true);
             var busy = new BusyForm(add ? "Adding Co-Owners..." : "Removing Co-Owners..."); busy.Show(this);
 
-            var bgTask = Task.Run(() => Execute(add, users));
+            var bgTask = Task.Run(() => Execute(add, users, me, owners, keepOwnership));
             bgTask.ContinueWith(t =>
             {
                 try { busy.Close(); } catch { /* safe cleanup */ }
@@ -193,33 +239,39 @@ namespace Flow_Finder
                 }
 
                 var result = t.Result;
-                if (result.Succeeded > 0) ChangesMade = true;
+                if (result.Succeeded > 0 || result.OwnershipChanged) ChangesMade = true;
                 ShowSummary(add, result);
             }, TaskScheduler.FromCurrentSynchronizationContext());
             _lastOperation = bgTask;
         }
 
-        private BulkResult Execute(bool add, List<ListItem> users)
-        {
-            var work = new List<(KeyValuePair<Guid, string> Flow, ListItem User, OrganizationRequest Request)>();
-            foreach (var flow in _flows)
-            {
-                foreach (var user in users)
-                {
-                    var target = new EntityReference("workflow", flow.Key);
-                    var principal = new EntityReference("systemuser", user.Id);
-                    OrganizationRequest req = add
-                        ? (OrganizationRequest)new GrantAccessRequest
-                        {
-                            Target = target,
-                            PrincipalAccess = new PrincipalAccess { Principal = principal, AccessMask = AccessRights.ReadAccess | AccessRights.WriteAccess | AccessRights.AppendAccess | AccessRights.AppendToAccess }
-                        }
-                        : new RevokeAccessRequest { Target = target, Revokee = principal };
-                    work.Add((flow, user, req));
-                }
-            }
+        private static bool IsUser(EntityReference principal, Guid userId)
+            => principal != null && principal.LogicalName == "systemuser" && principal.Id == userId;
 
-            var result = new BulkResult { Total = work.Count };
+        private static OrganizationRequest BuildRequest(bool add, Guid flowId, EntityReference principal)
+        {
+            var target = new EntityReference("workflow", flowId);
+            return add
+                ? (OrganizationRequest)new GrantAccessRequest
+                {
+                    Target = target,
+                    PrincipalAccess = new PrincipalAccess { Principal = principal, AccessMask = AccessRights.ReadAccess | AccessRights.WriteAccess | AccessRights.AppendAccess | AccessRights.AppendToAccess }
+                }
+                : new RevokeAccessRequest { Target = target, Revokee = principal };
+        }
+
+        private BulkResult Execute(bool add, List<ListItem> users, Guid me, Dictionary<Guid, EntityReference> owners, bool keepOwnership)
+        {
+            var result = new BulkResult { Total = _flows.Count * users.Count };
+            var mine = _flows.Where(f => !owners.TryGetValue(f.Key, out var o) || IsUser(o, me)).ToList();
+            var notMine = _flows.Where(f => owners.TryGetValue(f.Key, out var o) && !IsUser(o, me)).ToList();
+
+            // Flows you own: every flow/user pair in batches.
+            var work = new List<(KeyValuePair<Guid, string> Flow, ListItem User)>();
+            foreach (var flow in mine)
+                foreach (var user in users)
+                    work.Add((flow, user));
+
             for (int start = 0; start < work.Count; start += BatchSize)
             {
                 var batch = work.Skip(start).Take(BatchSize).ToList();
@@ -228,30 +280,69 @@ namespace Flow_Finder
                     Settings = new ExecuteMultipleSettings { ContinueOnError = true, ReturnResponses = false },
                     Requests = new OrganizationRequestCollection()
                 };
-                multi.Requests.AddRange(batch.Select(b => b.Request));
+                multi.Requests.AddRange(batch.Select(b => BuildRequest(add, b.Flow.Key, new EntityReference("systemuser", b.User.Id))));
 
-                ExecuteMultipleResponse resp;
                 try
                 {
-                    resp = (ExecuteMultipleResponse)_service.Execute(multi);
+                    var resp = (ExecuteMultipleResponse)_service.Execute(multi);
+                    // with ReturnResponses = false only faulted requests come back
+                    var faulted = 0;
+                    foreach (var r in resp.Responses)
+                    {
+                        if (r.Fault == null) continue;
+                        faulted++;
+                        var b = batch[r.RequestIndex];
+                        result.Failures.Add($"{b.Flow.Value} / {b.User.Name}: {r.Fault.Message}");
+                    }
+                    result.Succeeded += batch.Count - faulted;
                 }
                 catch (Exception ex)
                 {
                     // the whole batch failed (e.g. connection dropped); record each item so the summary is accurate
                     foreach (var b in batch) result.Failures.Add($"{b.Flow.Value} / {b.User.Name}: {ex.Message}");
-                    continue;
                 }
+            }
 
-                // with ReturnResponses = false only faulted requests come back
-                var faulted = new HashSet<int>();
-                foreach (var r in resp.Responses)
+            // Flows someone else owns: become the owner, make the changes, then either keep ownership
+            // (sharing the flow with the previous owner) or hand the flow back.
+            foreach (var flow in notMine)
+            {
+                var original = owners[flow.Key];
+                Action changeCoOwners = () =>
                 {
-                    if (r.Fault == null) continue;
-                    faulted.Add(r.RequestIndex);
-                    var b = batch[r.RequestIndex];
-                    result.Failures.Add($"{b.Flow.Value} / {b.User.Name}: {r.Fault.Message}");
+                    foreach (var user in users)
+                    {
+                        try { _service.Execute(BuildRequest(add, flow.Key, new EntityReference("systemuser", user.Id))); result.Succeeded++; }
+                        catch (Exception ex) { result.Failures.Add($"{flow.Value} / {user.Name}: {ex.Message}"); }
+                    }
+                };
+
+                try
+                {
+                    if (keepOwnership)
+                    {
+                        FlowOwnership.SetOwner(_service, flow.Key, new EntityReference("systemuser", me));
+                        result.OwnershipChanged = true;
+                        try { _service.Execute(BuildRequest(true, flow.Key, original)); }
+                        catch (Exception ex) { result.Failures.Add($"{flow.Value}: you are now the owner, but keeping {FlowOwnership.Describe(original)} as Co-Owner failed: {ex.Message}"); }
+                        changeCoOwners();
+                    }
+                    else
+                    {
+                        FlowOwnership.WithTemporaryOwnership(_service, flow.Key, original, me, changeCoOwners);
+                        _logInfo($"Borrowed ownership of {flow.Value} from {FlowOwnership.Describe(original)} and gave it back");
+                    }
                 }
-                result.Succeeded += batch.Count - faulted.Count;
+                catch (FlowOwnership.OwnershipRestoreException ex)
+                {
+                    result.OwnershipChanged = true;
+                    result.Failures.Add($"{flow.Value}: {ex.Message}");
+                }
+                catch (Exception ex)
+                {
+                    // taking ownership failed, so nothing on this flow changed
+                    foreach (var user in users) result.Failures.Add($"{flow.Value} / {user.Name}: could not take ownership: {ex.Message}");
+                }
             }
 
             var verb = add ? "Added" : "Removed";
@@ -280,6 +371,7 @@ namespace Flow_Finder
         {
             public int Total { get; set; }
             public int Succeeded { get; set; }
+            public bool OwnershipChanged { get; set; }
             public List<string> Failures { get; } = new List<string>();
         }
 

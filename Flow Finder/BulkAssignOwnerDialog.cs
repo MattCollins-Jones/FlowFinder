@@ -195,39 +195,42 @@ namespace Flow_Finder
             var newOwner = new EntityReference("systemuser", user.Id);
             var result = new BulkResult { Total = flows.Count };
 
-            for (int start = 0; start < flows.Count; start += BatchSize)
+            if (keepPrevious)
             {
-                var batch = flows.Skip(start).Take(BatchSize).ToList();
-                var multi = new ExecuteMultipleRequest
+                AssignKeepingPreviousOwners(newOwner, user, flows, result);
+            }
+            else
+            {
+                for (int start = 0; start < flows.Count; start += BatchSize)
                 {
-                    Settings = new ExecuteMultipleSettings { ContinueOnError = true, ReturnResponses = false },
-                    Requests = new OrganizationRequestCollection()
-                };
-                foreach (var f in batch)
-                    multi.Requests.Add(new UpdateRequest { Target = new Entity("workflow", f.Id) { ["ownerid"] = newOwner } });
-
-                var faulted = new HashSet<int>();
-                try
-                {
-                    var resp = (ExecuteMultipleResponse)_service.Execute(multi);
-                    // with ReturnResponses = false only faulted requests come back
-                    foreach (var r in resp.Responses)
+                    var batch = flows.Skip(start).Take(BatchSize).ToList();
+                    var multi = new ExecuteMultipleRequest
                     {
-                        if (r.Fault == null) continue;
-                        faulted.Add(r.RequestIndex);
-                        result.Failures.Add($"{batch[r.RequestIndex].Name}: {r.Fault.Message}");
+                        Settings = new ExecuteMultipleSettings { ContinueOnError = true, ReturnResponses = false },
+                        Requests = new OrganizationRequestCollection()
+                    };
+                    foreach (var f in batch)
+                        multi.Requests.Add(new UpdateRequest { Target = new Entity("workflow", f.Id) { ["ownerid"] = newOwner } });
+
+                    try
+                    {
+                        var resp = (ExecuteMultipleResponse)_service.Execute(multi);
+                        // with ReturnResponses = false only faulted requests come back
+                        var faulted = 0;
+                        foreach (var r in resp.Responses)
+                        {
+                            if (r.Fault == null) continue;
+                            faulted++;
+                            result.Failures.Add($"{batch[r.RequestIndex].Name}: {r.Fault.Message}");
+                        }
+                        result.Succeeded += batch.Count - faulted;
+                    }
+                    catch (Exception ex)
+                    {
+                        // the whole batch failed (e.g. connection dropped); record each flow so the summary is accurate
+                        foreach (var f in batch) result.Failures.Add($"{f.Name}: {ex.Message}");
                     }
                 }
-                catch (Exception ex)
-                {
-                    // the whole batch failed (e.g. connection dropped); record each flow so the summary is accurate
-                    for (int i = 0; i < batch.Count; i++) { faulted.Add(i); result.Failures.Add($"{batch[i].Name}: {ex.Message}"); }
-                }
-
-                var assigned = batch.Where((f, i) => !faulted.Contains(i)).ToList();
-                result.Succeeded += assigned.Count;
-
-                if (keepPrevious) ShareWithPreviousOwners(assigned, result);
             }
 
             _logInfo($"Assigned {user.Name} as owner of {result.Succeeded} of {result.Total} flow(s)");
@@ -235,38 +238,47 @@ namespace Flow_Finder
             return result;
         }
 
-        private void ShareWithPreviousOwners(List<FlowRef> flows, BulkResult result)
+        /// <summary>
+        /// Sharing a flow needs its owner, so for each flow: take ownership (if not already yours), share it with the
+        /// previous owner as a Co-Owner, then assign it to the new owner.
+        /// </summary>
+        private void AssignKeepingPreviousOwners(EntityReference newOwner, ListItem user, List<FlowRef> flows, BulkResult result)
         {
-            var withOwner = flows.Where(f => f.OwnerId != Guid.Empty).ToList();
-            if (!withOwner.Any()) return;
+            var me = FlowOwnership.CurrentUserId(_service);
+            var meRef = new EntityReference("systemuser", me);
+            var owners = FlowOwnership.GetOwners(_service, flows.Select(f => f.Id));
 
-            var multi = new ExecuteMultipleRequest
+            foreach (var f in flows)
             {
-                Settings = new ExecuteMultipleSettings { ContinueOnError = true, ReturnResponses = false },
-                Requests = new OrganizationRequestCollection()
-            };
-            foreach (var f in withOwner)
-            {
-                multi.Requests.Add(new GrantAccessRequest
+                owners.TryGetValue(f.Id, out var previous);
+                var step = "take ownership";
+                try
                 {
-                    Target = new EntityReference("workflow", f.Id),
-                    PrincipalAccess = new PrincipalAccess
+                    bool previousIsMe = previous != null && previous.LogicalName == "systemuser" && previous.Id == me;
+                    if (previous != null)
                     {
-                        Principal = new EntityReference("systemuser", f.OwnerId),
-                        AccessMask = AccessRights.ReadAccess | AccessRights.WriteAccess | AccessRights.AppendAccess | AccessRights.AppendToAccess
+                        if (!previousIsMe) FlowOwnership.SetOwner(_service, f.Id, meRef);
+                        step = "share it with the previous owner";
+                        _service.Execute(new GrantAccessRequest
+                        {
+                            Target = new EntityReference("workflow", f.Id),
+                            PrincipalAccess = new PrincipalAccess
+                            {
+                                Principal = previous,
+                                AccessMask = AccessRights.ReadAccess | AccessRights.WriteAccess | AccessRights.AppendAccess | AccessRights.AppendToAccess
+                            }
+                        });
                     }
-                });
-            }
-
-            try
-            {
-                var resp = (ExecuteMultipleResponse)_service.Execute(multi);
-                foreach (var r in resp.Responses)
-                    if (r.Fault != null) result.Failures.Add($"{withOwner[r.RequestIndex].Name}: owner changed, but keeping the previous owner as Co-Owner failed: {r.Fault.Message}");
-            }
-            catch (Exception ex)
-            {
-                foreach (var f in withOwner) result.Failures.Add($"{f.Name}: owner changed, but keeping the previous owner as Co-Owner failed: {ex.Message}");
+                    step = $"assign it to {user.Name}";
+                    if (user.Id != me) FlowOwnership.SetOwner(_service, f.Id, newOwner);
+                    else if (previous == null) FlowOwnership.SetOwner(_service, f.Id, meRef);
+                    result.Succeeded++;
+                }
+                catch (Exception ex)
+                {
+                    var now = step == "take ownership" ? "nothing was changed" : "you are its owner for now";
+                    result.Failures.Add($"{f.Name}: could not {step} ({now}): {ex.Message}");
+                }
             }
         }
 
