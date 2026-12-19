@@ -238,8 +238,11 @@
     </Reference>
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="BulkAssignOwnerDialog.cs" />
+    <Compile Include="BulkCoOwnersDialog.cs" />
     <Compile Include="BusyForm.cs" />
     <Compile Include="FlowFinder.cs" />
+    <Compile Include="FlowOwnership.cs" />
     <Compile Include="FlowFinderControl.cs">
       <SubType>UserControl</SubType>
     </Compile>
