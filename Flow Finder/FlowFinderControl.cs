@@ -160,8 +160,11 @@ namespace Flow_Finder
             try
             {
                 var count = GetCheckedFlows().Count;
-                var item = toolStripMenu?.Items.Find("tsbManageCoOwners", false).FirstOrDefault();
-                if (item != null) item.Text = count > 0 ? $"Manage Co-Owners ({count} selected)" : "Manage Co-Owners";
+                var suffix = count > 0 ? $" ({count} selected)" : string.Empty;
+                var coOwners = toolStripMenu?.Items.Find("tsbManageCoOwners", false).FirstOrDefault();
+                if (coOwners != null) coOwners.Text = "Manage Co-Owners" + suffix;
+                var assign = toolStripMenu?.Items.Find("tsbAssignOwner", false).FirstOrDefault();
+                if (assign != null) assign.Text = "Assign Owner" + suffix;
             }
             catch { }
         }
@@ -914,6 +917,7 @@ namespace Flow_Finder
                 {
                     AddRuntimeButtonIfMissing("tsbSelectAll", "Select All", (s, ev) => SetAllVisibleChecked(true));
                     AddRuntimeButtonIfMissing("tsbClearSelection", "Clear Selection", (s, ev) => SetAllVisibleChecked(false));
+                    AddRuntimeButtonIfMissing("tsbAssignOwner", "Assign Owner", global::FlowFinder.Properties.Resources.UsersMan, tsbAssignOwner_Click);
                     AddRuntimeButtonIfMissing("tsbManageCoOwners", "Manage Co-Owners", global::FlowFinder.Properties.Resources.UsersMan, tsbManageCoOwners_Click);
                     AddRuntimeButtonIfMissing("tsbManageSolutions", "Manage Solutions", global::FlowFinder.Properties.Resources.SolIcon, tsbManageSolutions_Click);
                     AddRuntimeButtonIfMissing("tsbViewSchema", "View Schema", CreateCodeIcon(), tsbViewSchema_Click);
@@ -1118,14 +1122,45 @@ namespace Flow_Finder
             {
                 dlg.ShowDialog(this);
                 try { dlg.LastOperation?.Wait(5000); } catch { }
-                if (!dlg.ChangesMade) return;
-
-                var mode = mySettings?.RefreshAfterDialogMode ?? Flow_Finder.RefreshMode.RefreshFlow;
-                if (mode == Flow_Finder.RefreshMode.None) return;
-                // a single flow can be refreshed in place; for several flows one full reload is cheaper than many single refreshes
-                if (flows.Count == 1 && mode == Flow_Finder.RefreshMode.RefreshFlow) RefreshSingleFlow(flows[0].Key);
-                else ExecuteMethod(FindCloudFlows);
+                if (dlg.ChangesMade) RefreshAfterBulkChange(flows.Select(f => f.Key).ToList());
             }
+        }
+
+        private void tsbAssignOwner_Click(object sender, EventArgs e)
+        {
+            try { dgvFlows.EndEdit(); } catch { }
+            var flows = GetCheckedFlows();
+            if (!flows.Any())
+            {
+                // nothing ticked: fall back to the highlighted flow
+                var row = (dgvFlows.SelectedRows != null && dgvFlows.SelectedRows.Count > 0) ? dgvFlows.SelectedRows[0] : dgvFlows.CurrentRow;
+                if (row == null || !(row.Tag is Guid flowId)) { MessageBox.Show("Tick the flows to reassign in the Select column, or highlight one flow.", "Info", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+                flows.Add(new KeyValuePair<Guid, string>(flowId, row.Cells["Name"].Value?.ToString() ?? flowId.ToString()));
+            }
+
+            var byId = lastResults.GroupBy(f => f.Id).ToDictionary(g => g.Key, g => g.First());
+            var refs = flows.Select(f => new BulkAssignOwnerDialog.FlowRef
+            {
+                Id = f.Key,
+                Name = f.Value,
+                OwnerId = byId.TryGetValue(f.Key, out var fi) ? fi.OwnerId : Guid.Empty
+            }).ToList();
+
+            using (var dlg = new BulkAssignOwnerDialog(Service, refs, s => LogInfo(s), s => LogWarning(s)))
+            {
+                dlg.ShowDialog(this);
+                try { dlg.LastOperation?.Wait(5000); } catch { }
+                if (dlg.ChangesMade) RefreshAfterBulkChange(flows.Select(f => f.Key).ToList());
+            }
+        }
+
+        private void RefreshAfterBulkChange(List<Guid> flowIds)
+        {
+            var mode = mySettings?.RefreshAfterDialogMode ?? Flow_Finder.RefreshMode.RefreshFlow;
+            if (mode == Flow_Finder.RefreshMode.None) return;
+            // a single flow can be refreshed in place; for several flows one full reload is cheaper than many single refreshes
+            if (flowIds.Count == 1 && mode == Flow_Finder.RefreshMode.RefreshFlow) RefreshSingleFlow(flowIds[0]);
+            else ExecuteMethod(FindCloudFlows);
         }
 
         private void tsbManageSolutions_Click(object sender, EventArgs e)
